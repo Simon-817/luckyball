@@ -23,7 +23,8 @@ const DATA_SOURCES = [LOCAL_DATA_URL, DATA_URL, CDN_DATA_URL, LIVE_HTML_DATA_URL
 const REFRESH_DATA_SOURCES = [LOCAL_DATA_URL, LIVE_HTML_DATA_URL];
 const DRAW_REFRESH_INTERVAL_MS = 30_000;
 const PRIZE_DATA_URL = "./data/lottery_prizes.json";
-const HOT_COLD_WINDOW = 300;
+const HOT_COLD_WINDOW = 10;
+let lastRecentRedSearch;
 const FIXED_THIRD_LINE = { reds: [1, 14, 17, 18, 22, 26], blue: 1 };
 const CONSECUTIVE_PATTERN_WEIGHTS = [
   { id: "none", weight: 3485, runLength: 1, runCount: 0 },
@@ -601,37 +602,83 @@ function strategyDraws(currentDraws = state.draws, archive = globalThis.SsqStrat
   return [...byIssue.values()].sort((a, b) => Number(b.issue) - Number(a.issue));
 }
 
+function balancedRecentReds(recent) {
+  const key = recent.map(({ reds }) => reds.join(",")).join(";");
+  if (lastRecentRedSearch?.key === key) return lastRecentRedSearch.reds;
+  const hits = Array(RED_MAX + 1).fill(0);
+  for (const { reds } of recent) for (const n of reds) hits[n] += 1;
+  const latest = new Set(recent[0].reds);
+  const zones = [0, 0, 0];
+  const picks = [];
+  let best = null;
+  let bestRank = Infinity;
+
+  // Lexicographic preferences: zones, parity, size, closeness to 110, then recent hits.
+  // Ascending enumeration breaks any remaining tie by the lexicographically smallest combination.
+  function search(start, hot, cold, repeats, odds, small, pairs, sum, heat) {
+    const left = 6 - picks.length;
+    if (hot > 3 || cold > 1 || repeats > 2 || odds > 4 || small > 4 || pairs > 1 ||
+        hot + left < 2 || repeats + left < 1 || odds + left < 2 || small + left < 2) return;
+    if (sum + left * (2 * start + left - 1) / 2 > 130 ||
+        sum + left * (2 * RED_MAX - left + 1) / 2 < 90) return;
+    if (!left) {
+      if (pairs !== 1 || zones.some((count) => count === 0)) return;
+      const zonePenalty = zones.every((count) => count === 2) ? 0 : 1;
+      const rank = (((zonePenalty * 2 + Math.abs(odds - 3)) * 2 + Math.abs(small - 3)) * 21 +
+        Math.abs(sum - 110)) * 61 + (60 - heat);
+      if (rank < bestRank) {
+        bestRank = rank;
+        best = [...picks];
+      }
+      return;
+    }
+    for (let n = start; n <= RED_MAX - left + 1; n += 1) {
+      const zone = Math.floor((n - 1) / 11);
+      if (zones[zone] === 3) continue;
+      const extraPair = picks.length > 0 && picks[picks.length - 1] === n - 1;
+      picks.push(n);
+      zones[zone] += 1;
+      search(n + 1, hot + (hits[n] >= 3), cold + (hits[n] === 0), repeats + latest.has(n),
+        odds + (n % 2), small + (n <= 16), pairs + extraPair, sum + n, heat + hits[n]);
+      zones[zone] -= 1;
+      picks.pop();
+    }
+  }
+  search(RED_MIN, 0, 0, 0, 0, 0, 0, 0, 0);
+  lastRecentRedSearch = { key, reds: best };
+  return best;
+}
+
+function pickTrendBlue(draws, excludedBlues) {
+  const recent = draws.slice(0, HOT_COLD_WINDOW);
+  const hits = Array(BLUE_MAX + 1).fill(0);
+  for (const { blue } of recent) hits[blue] += 1;
+  const lastParity = recent[0].blue % 2;
+  let streak = 0;
+  for (const { blue } of recent) {
+    if (blue % 2 !== lastParity) break;
+    streak += 1;
+  }
+  const preferWarm = hits[recent[0].blue] >= 2;
+  const lastSeen = Array(BLUE_MAX + 1).fill(Infinity);
+  draws.forEach(({ blue }, index) => {
+    if (lastSeen[blue] === Infinity) lastSeen[blue] = index;
+  });
+  const parityPenalty = (n) => streak >= 3 && n % 2 === lastParity ? 1 : 0;
+  const temperatureRank = (n) => hits[n] === 0 ? 2 : ((hits[n] === 1) === preferWarm ? 0 : 1);
+  return range(BLUE_MIN, BLUE_MAX).filter((n) => !excludedBlues.has(n))
+    .sort((a, b) => parityPenalty(a) - parityPenalty(b) ||
+      temperatureRank(a) - temperatureRank(b) ||
+      hits[b] - hits[a] || lastSeen[a] - lastSeen[b] || a - b)[0];
+}
+
 function hotColdLine(draws, excludedBlues) {
   if (draws.length < HOT_COLD_WINDOW) {
-    throw new Error("冷热选号需要至少 300 期开奖记录，数据暂未加载完整");
+    throw new Error("第 2 注需要最近 10 期开奖记录，数据暂未加载完整");
   }
-
-  const redAll = Array(RED_MAX + 1).fill(0);
-  const redRecent = Array(RED_MAX + 1).fill(0);
-  const blueAll = Array(BLUE_MAX + 1).fill(0);
-  const blueRecent = Array(BLUE_MAX + 1).fill(0);
-  draws.forEach(({ reds, blue }, index) => {
-    const recent = index < HOT_COLD_WINDOW;
-    for (const red of reds) {
-      redAll[red] += 1;
-      if (recent) redRecent[red] += 1;
-    }
-    blueAll[blue] += 1;
-    if (recent) blueRecent[blue] += 1;
-  });
-
-  // Integer numerator of 70% full-history rate + 30% recent rate.
-  const score = (n, all, recent) => 7 * all[n] * HOT_COLD_WINDOW + 3 * recent[n] * draws.length;
-  const redScore = (n) => score(n, redAll, redRecent);
-  const byHeat = range(RED_MIN, RED_MAX).sort((a, b) => redScore(b) - redScore(a) || a - b);
-  const hottest = byHeat.slice(0, 3);
-  const coldest = byHeat.filter((n) => !hottest.includes(n))
-    .sort((a, b) => redScore(a) - redScore(b) || a - b).slice(0, 3);
-  const blueScore = (n) => score(n, blueAll, blueRecent);
-  const blue = range(BLUE_MIN, BLUE_MAX).filter((n) => !excludedBlues.has(n))
-    .sort((a, b) => blueScore(b) - blueScore(a) || a - b)[0];
-
-  return { reds: [...hottest, ...coldest].sort((a, b) => a - b), blue, type: "ai" };
+  const reds = balancedRecentReds(draws.slice(0, HOT_COLD_WINDOW));
+  if (!reds) throw new Error("近 10 期没有同时满足全部红球规则的组合，未降级为随机选号");
+  return { reds: [...reds], blue: pickTrendBlue(draws, excludedBlues), type: "ai" };
 }
 
 function generateAiLines() {
@@ -677,7 +724,7 @@ function makeCurrentLine(line, index) {
   node.className = `current-line${line.type === "ai" ? " is-generated" : ""}`;
   const label = document.createElement("span");
   label.className = "line-label";
-  const method = line.type === "fixed" ? "固定" : index === 1 ? "冷热号" : "生成";
+  const method = line.type === "fixed" ? "固定" : index === 1 ? "冷热＋形态" : "生成";
   label.textContent = `第${index + 1}注（${method}）`;
   node.append(label, makeNumberRow(line));
   return node;

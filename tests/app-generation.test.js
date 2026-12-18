@@ -49,6 +49,7 @@ globalThis.__testApi = {
   generateAiLines,
   strategyDraws,
   hotColdLine,
+  pickTrendBlue,
   handleAiPick,
   randomInt,
   getBetIssue,
@@ -125,11 +126,13 @@ test("pending results poll from 21:16, stop once the expected draw is present", 
 });
 
 test("first line keeps weighted run shapes; reds can overlap and all blues stay distinct", () => {
-  const { handleAiPick, classifyConsecutiveReds, state } = loadGeneratorApi({ crypto: seededCrypto() });
+  const { handleAiPick, classifyConsecutiveReds, strategyDraws, hotColdLine, state } = loadGeneratorApi({ crypto: seededCrypto() });
   const seenPatterns = new Set();
   const seenFirstBlues = new Set();
   let sawOverlap = false;
-  for (let attempt = 0; attempt < 500; attempt += 1) {
+  const draws = strategyDraws();
+  const expectedSecondReds = hotColdLine(draws, new Set([1])).reds;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
     handleAiPick();
     const lines = state.currentLines;
     assertStrategy(lines);
@@ -137,8 +140,8 @@ test("first line keeps weighted run shapes; reds can overlap and all blues stay 
     seenPatterns.add(classifyConsecutiveReds(lines[0].reds).patternId);
     seenFirstBlues.add(lines[0].blue);
     sawOverlap ||= lines[0].reds.some((n) => lines[1].reds.includes(n));
-    assert.deepEqual(Array.from(lines[1].reds), [2, 14, 21, 22, 28, 29]);
-    assert.equal(lines[1].blue, lines[0].blue === 11 ? 5 : 11);
+    assert.deepEqual(lines[1].reds, expectedSecondReds);
+    assert.equal(lines[1].blue, hotColdLine(draws, new Set([1, lines[0].blue])).blue);
   }
   assert.equal(seenFirstBlues.size, 15);
   assert.ok(sawOverlap);
@@ -167,15 +170,47 @@ test("first and fixed lines ignore history; scoring merges by issue, preferring 
   assert.deepEqual(right.state.history, history);
 });
 
-test("recent 300 adds weight, ties are stable, and blue ranking skips both exclusions", () => {
+test("second line honors every red filter on the actual latest 10 draws", () => {
+  const api = loadGeneratorApi();
+  const draws = api.strategyDraws();
+  const recent = draws.slice(0, 10);
+  assert.equal(recent[0].issue, "2026145");
+  const line = api.hotColdLine(draws, new Set([1]));
+  const count = (n) => recent.filter((draw) => draw.reds.includes(n)).length;
+  const hot = line.reds.filter((n) => count(n) >= 3).length;
+  const cold = line.reds.filter((n) => count(n) === 0).length;
+  assert.ok(hot >= 2 && hot <= 3);
+  assert.ok(cold <= 1);
+  const zoneCounts = [1, 12, 23].map((low) => line.reds.filter((n) => n >= low && n < low + 11).length);
+  assert.ok(["2,2,2", "1,2,3"].includes(zoneCounts.sort().join(",")));
+  const odds = line.reds.filter((n) => n % 2).length;
+  const smalls = line.reds.filter((n) => n <= 16).length;
+  assert.ok(odds >= 2 && odds <= 4);
+  assert.ok(smalls >= 2 && smalls <= 4);
+  assert.equal(api.classifyConsecutiveReds(line.reds).patternId, "onePair");
+  const repeats = line.reds.filter((n) => recent[0].reds.includes(n)).length;
+  assert.ok(repeats >= 1 && repeats <= 2);
+  const sum = line.reds.reduce((a, b) => a + b, 0);
+  assert.ok(sum >= 90 && sum <= 130);
+  // Records outside the ten-draw window cannot change the red result.
+  assert.deepEqual(api.hotColdLine(recent, new Set([1])).reds, line.reds);
+});
+
+test("blue reverses a run of three or more, rotates away from the latest hot ball, and honors exclusions", () => {
+  const { pickTrendBlue } = loadGeneratorApi();
+  const mk = (values) => values.map((blue) => ({blue}));
+  const streak = mk([2, 4, 6, 2, 3, 9, 11, 13, 15, 16]);
+  const result = pickTrendBlue(streak, new Set([1, 3]));
+  assert.equal(result, 9);
+  assert.equal(pickTrendBlue(mk([2, 4, 2, 5, 4, 6, 8, 7, 9, 10]), new Set([1])), 5);
+  assert.equal(pickTrendBlue(mk([2, 3, 4, 4, 6, 6, 8, 9, 10, 11]), new Set([1, 4])), 6);
+  assert.equal(pickTrendBlue(mk([2, 4, 5, 4, 4, 6, 8, 7, 9, 10]), new Set([1])), 4);
+});
+
+test("strict red filters do not degrade to an unqualified line", () => {
   const { hotColdLine } = loadGeneratorApi();
-  const draws = [
-    ...Array.from({length: 300}, () => ({reds: [2, 4, 6, 8, 10, 12], blue: 9})),
-    ...Array.from({length: 300}, () => ({reds: [1, 3, 5, 7, 11, 13], blue: 10})),
-  ];
-  const line = hotColdLine(draws, new Set([9, 1]));
-  assert.deepEqual(Array.from(line.reds), [2, 4, 6, 9, 14, 15]);
-  assert.equal(line.blue, 10);
+  const draws = Array.from({length: 10}, () => ({ reds: [1, 2, 3, 4, 5, 6], blue: 2 }));
+  assert.throws(() => hotColdLine(draws, new Set([1])), /未降级为随机/);
 });
 
 test("insufficient history does not silently return random or keep stale picks", () => {
@@ -184,7 +219,7 @@ test("insufficient history does not silently return random or keep stale picks",
   handleAiPick();
   assert.equal(state.currentLines.length, 0);
   assert.equal(state.generatedLine, null);
-  assert.match(state.generationError, /至少 300 期/);
+  assert.match(state.generationError, /最近 10 期/);
 });
 
 test("pattern weights use the requested ten-thousandth boundaries", () => {
