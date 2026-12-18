@@ -8,5 +8,8 @@ const INDEX_HTML = fs.readFileSync(path.join(__dirname, "..", "index.html"), "ut
 test("draw refresh scripts use the current cache-busting version", () => {
   assert.match(INDEX_HTML, /history-utils\.js\?v=20260929-live-draw-v11/);
   assert.match(INDEX_HTML, /restored-history\.js\?v=20260929-live-draw-v11/);
-  assert.match(INDEX_HTML, /app\.js\?v=20260929-live-draw-v11/);
+  const archive = INDEX_HTML.indexOf('src="./data/ssq-strategy-history.js?v=2026145"');
+  const app = INDEX_HTML.indexOf('src="./app.js?v=20261218-hot-cold-v1"');
+  assert.ok(archive >= 0 && archive < app, "the history archive must load before app.js");
+  assert.ok(fs.existsSync(path.join(__dirname, "..", "data", "ssq-strategy-history.js")));
 });

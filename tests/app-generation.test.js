@@ -6,6 +6,9 @@ const vm = require("node:vm");
 const { createHash } = require("node:crypto");
 
 const APP_JS = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
+const ARCHIVE = vm.runInNewContext(
+  fs.readFileSync(path.join(__dirname, "..", "data", "ssq-strategy-history.js"), "utf8"),
+);
 
 function loadGeneratorApi(overrides = {}) {
   const noopElement = {
@@ -19,6 +22,7 @@ function loadGeneratorApi(overrides = {}) {
     setAttribute() {},
   };
   const context = {
+    SsqStrategyHistory: ARCHIVE,
     document: {
       activeElement: noopElement,
       addEventListener() {},
@@ -43,6 +47,8 @@ function loadGeneratorApi(overrides = {}) {
   const source = `${APP_JS.replace(/\nbindEvents\(\);[\s\S]*$/, "")}
 globalThis.__testApi = {
   generateAiLines,
+  strategyDraws,
+  hotColdLine,
   handleAiPick,
   randomInt,
   getBetIssue,
@@ -118,37 +124,67 @@ test("pending results poll from 21:16, stop once the expected draw is present", 
   assert.equal(shouldRefreshPendingDraw(Date.parse("2026-09-29T13:17:00Z")), false);
 });
 
-test("pick button generates valid probability-shaped reds and distinct blues across 1000 batches", () => {
+test("first line keeps weighted run shapes; reds can overlap and all blues stay distinct", () => {
   const { handleAiPick, classifyConsecutiveReds, state } = loadGeneratorApi({ crypto: seededCrypto() });
   const seenPatterns = new Set();
-  const seenBlues = [new Set(), new Set()];
-  for (let attempt = 0; attempt < 1000; attempt += 1) {
+  const seenFirstBlues = new Set();
+  let sawOverlap = false;
+  for (let attempt = 0; attempt < 500; attempt += 1) {
     handleAiPick();
-    assertStrategy(state.currentLines);
-    assert.equal(state.generatedLine, state.currentLines[0]);
-    state.currentLines.slice(0, 2).forEach((line, index) => {
-      seenPatterns.add(classifyConsecutiveReds(line.reds).patternId);
-      seenBlues[index].add(line.blue);
-    });
+    const lines = state.currentLines;
+    assertStrategy(lines);
+    assert.equal(state.generatedLine, lines[0]);
+    seenPatterns.add(classifyConsecutiveReds(lines[0].reds).patternId);
+    seenFirstBlues.add(lines[0].blue);
+    sawOverlap ||= lines[0].reds.some((n) => lines[1].reds.includes(n));
+    assert.deepEqual(Array.from(lines[1].reds), [2, 14, 21, 22, 28, 29]);
+    assert.equal(lines[1].blue, lines[0].blue === 11 ? 5 : 11);
   }
-  assert.deepEqual(seenBlues.map((set) => set.size), [15, 15]);
-  assert.ok(seenPatterns.has("none"));
-  assert.ok(seenPatterns.has("onePair"));
-  assert.ok(seenPatterns.has("twoPairs"));
-  assert.ok(seenPatterns.has("oneTriple"));
+  assert.equal(seenFirstBlues.size, 15);
+  assert.ok(sawOverlap);
+  for (const pattern of ["none", "onePair", "twoPairs", "oneTriple"]) assert.ok(seenPatterns.has(pattern));
 });
 
-test("generation does not depend on past draws or alter saved history", () => {
+test("first and fixed lines ignore history; scoring merges by issue, preferring verified live rows", () => {
   const left = loadGeneratorApi({ crypto: seededCrypto() });
   const right = loadGeneratorApi({ crypto: seededCrypto() });
   const history = [{ issue: "2026082", lines: [{ reds: [2, 4, 6, 8, 10, 12], blue: 2 }] }];
-  right.state.draws = [{ issue: "2026100", reds: [2, 3, 4, 5, 6, 7], blue: 16 }];
-  right.state.latestDraw = right.state.draws[0];
+  right.state.draws = [
+    { issue: "2026145", reds: [2, 3, 4, 5, 6, 7], blue: 16 },
+    { issue: "2026146", reds: [13, 15, 17, 19, 21, 23], blue: 12 },
+    { issue: "2026147", reds: [2, 2, 4, 5, 6, 7], blue: 17 },
+  ];
   right.state.history = structuredClone(history);
+  const draws = right.strategyDraws();
+  assert.equal(draws.length, 3543);
+  assert.equal(draws[0].issue, "2026146");
+  assert.equal(draws[1].blue, 16);
+  assert.equal(right.strategyDraws([], ARCHIVE).length, 3542);
   for (let attempt = 0; attempt < 20; attempt += 1) {
-    assert.equal(JSON.stringify(left.generateAiLines()), JSON.stringify(right.generateAiLines()));
+    const a = left.generateAiLines(), b = right.generateAiLines();
+    assert.equal(JSON.stringify([a[0],a[2]]), JSON.stringify([b[0],b[2]]));
   }
   assert.deepEqual(right.state.history, history);
+});
+
+test("recent 300 adds weight, ties are stable, and blue ranking skips both exclusions", () => {
+  const { hotColdLine } = loadGeneratorApi();
+  const draws = [
+    ...Array.from({length: 300}, () => ({reds: [2, 4, 6, 8, 10, 12], blue: 9})),
+    ...Array.from({length: 300}, () => ({reds: [1, 3, 5, 7, 11, 13], blue: 10})),
+  ];
+  const line = hotColdLine(draws, new Set([9, 1]));
+  assert.deepEqual(Array.from(line.reds), [2, 4, 6, 9, 14, 15]);
+  assert.equal(line.blue, 10);
+});
+
+test("insufficient history does not silently return random or keep stale picks", () => {
+  const { handleAiPick, state } = loadGeneratorApi({ SsqStrategyHistory: [] });
+  state.currentLines = [{ reds: [1, 2, 3, 4, 5, 6], blue: 2 }];
+  handleAiPick();
+  assert.equal(state.currentLines.length, 0);
+  assert.equal(state.generatedLine, null);
+  assert.match(state.generationError, /至少 300 期/);
 });
 
 test("pattern weights use the requested ten-thousandth boundaries", () => {
@@ -195,19 +231,6 @@ test("red construction honors every supported consecutive structure", () => {
     assert.ok(reds, `failed to construct ${target.patternId}`);
     assert.equal(api.matchesConsecutiveTarget(reds, target), true);
   });
-});
-
-test("red construction avoids other lines first and relaxes only when required", () => {
-  const blocked = [1, 14, 17, 18, 22, 26];
-  const api = loadGeneratorApi({ crypto: seededCrypto(9000) });
-  const feasible = { patternId: "onePair", runLength: 2, runCount: 1, zones: ["low"] };
-  const disjoint = api.generateRedsForTarget(feasible, blocked);
-  assert.equal(disjoint.filter((num) => blocked.includes(num)).length, 0);
-
-  const forced = { patternId: "oneQuad", runLength: 4, runCount: 1, zones: ["mid"] };
-  const relaxed = api.generateRedsForTarget(forced, blocked);
-  assert.ok(relaxed.filter((num) => blocked.includes(num)).length >= 1);
-  assert.equal(api.matchesConsecutiveTarget(relaxed, forced), true);
 });
 
 test("integer sampling rejects the partial crypto bucket", () => {

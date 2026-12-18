@@ -23,7 +23,7 @@ const DATA_SOURCES = [LOCAL_DATA_URL, DATA_URL, CDN_DATA_URL, LIVE_HTML_DATA_URL
 const REFRESH_DATA_SOURCES = [LOCAL_DATA_URL, LIVE_HTML_DATA_URL];
 const DRAW_REFRESH_INTERVAL_MS = 30_000;
 const PRIZE_DATA_URL = "./data/lottery_prizes.json";
-const CURRENT_PICK_COUNT = 3;
+const HOT_COLD_WINDOW = 300;
 const FIXED_THIRD_LINE = { reds: [1, 14, 17, 18, 22, 26], blue: 1 };
 const CONSECUTIVE_PATTERN_WEIGHTS = [
   { id: "none", weight: 3485, runLength: 1, runCount: 0 },
@@ -98,6 +98,7 @@ const state = {
   draws: [],
   latestDraw: null,
   generatedLine: null,
+  generationError: "",
   currentLines: [],
   history: [],
   historyFilter: "30d",
@@ -508,10 +509,9 @@ function possibleRunStarts(runLength, zone, allowed) {
   return starts;
 }
 
-function tryGenerateReds(target, allowedNumbers, blockedNumbers, maxOverlap, maxAttempts = 500) {
+function tryGenerateReds(target, allowedNumbers, maxAttempts = 500) {
   if (allowedNumbers.length < 6) return null;
   const allowed = new Set(allowedNumbers);
-  const blocked = new Set(blockedNumbers);
   const startPools = new Map();
   for (const zone of new Set(target.zones)) {
     const starts = possibleRunStarts(target.runLength, zone, allowed);
@@ -539,8 +539,7 @@ function tryGenerateReds(target, allowedNumbers, blockedNumbers, maxOverlap, max
     const needed = 6 - selected.size;
     if (remaining.length < needed) continue;
     const reds = [...selected, ...remaining.slice(0, needed)].sort((left, right) => left - right);
-    const overlap = reds.filter((num) => blocked.has(num)).length;
-    if (overlap <= maxOverlap && matchesConsecutiveTarget(reds, target)) return reds;
+    if (matchesConsecutiveTarget(reds, target)) return reds;
   }
   return null;
 }
@@ -567,23 +566,12 @@ function findMatchingCombination(target, allowedNumbers) {
   return null;
 }
 
-function generateRedsForTarget(target, blockedNumbers = []) {
+function generateRedsForTarget(target) {
   const allReds = range(RED_MIN, RED_MAX);
-  const blocked = new Set(blockedNumbers);
-  const withoutOverlap = allReds.filter((num) => !blocked.has(num));
-  const disjoint = tryGenerateReds(target, withoutOverlap, blockedNumbers, 0);
-  if (disjoint) return disjoint;
-  const exhaustiveDisjoint = findMatchingCombination(target, withoutOverlap);
-  if (exhaustiveDisjoint) return exhaustiveDisjoint;
-
-  for (let maxOverlap = 1; maxOverlap <= 6; maxOverlap += 1) {
-    const reds = tryGenerateReds(target, allReds, blockedNumbers, maxOverlap);
-    if (reds) return reds;
-  }
-  return null;
+  return tryGenerateReds(target, allReds) || findMatchingCombination(target, allReds);
 }
 
-function generateRedsForPattern(pattern, blockedNumbers) {
+function generateRedsForPattern(pattern) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const target = {
       patternId: pattern.id,
@@ -591,28 +579,67 @@ function generateRedsForPattern(pattern, blockedNumbers) {
       runCount: pattern.runCount,
       zones: Array.from({ length: pattern.runCount }, () => sampleRunZone(pattern.runLength)),
     };
-    const reds = generateRedsForTarget(target, blockedNumbers);
+    const reds = generateRedsForTarget(target);
     if (reds) return reds;
   }
-  throw new Error(`Unable to generate red balls for ${pattern.id}`);
+  throw new Error("本次未生成符合连号规则的号码，请重试");
+}
+
+function strategyDraws(currentDraws = state.draws, archive = globalThis.SsqStrategyHistory) {
+  const byIssue = new Map();
+  const add = (issue, reds, blue) => {
+    const key = String(issue);
+    if (!/^\d{7}$/.test(key) || !Array.isArray(reds) || reds.length !== 6 ||
+        new Set(reds).size !== 6 || !reds.every((n) => Number.isInteger(n) && n >= RED_MIN && n <= RED_MAX) ||
+        !Number.isInteger(blue) || blue < BLUE_MIN || blue > BLUE_MAX) return;
+    byIssue.set(key, { issue: key, reds, blue });
+  };
+  for (const [issue, r1, r2, r3, r4, r5, r6, blue] of archive || []) {
+    add(issue, [r1, r2, r3, r4, r5, r6], blue);
+  }
+  for (const { issue, reds, blue } of currentDraws) add(issue, reds, blue);
+  return [...byIssue.values()].sort((a, b) => Number(b.issue) - Number(a.issue));
+}
+
+function hotColdLine(draws, excludedBlues) {
+  if (draws.length < HOT_COLD_WINDOW) {
+    throw new Error("冷热选号需要至少 300 期开奖记录，数据暂未加载完整");
+  }
+
+  const redAll = Array(RED_MAX + 1).fill(0);
+  const redRecent = Array(RED_MAX + 1).fill(0);
+  const blueAll = Array(BLUE_MAX + 1).fill(0);
+  const blueRecent = Array(BLUE_MAX + 1).fill(0);
+  draws.forEach(({ reds, blue }, index) => {
+    const recent = index < HOT_COLD_WINDOW;
+    for (const red of reds) {
+      redAll[red] += 1;
+      if (recent) redRecent[red] += 1;
+    }
+    blueAll[blue] += 1;
+    if (recent) blueRecent[blue] += 1;
+  });
+
+  // Integer numerator of 70% full-history rate + 30% recent rate.
+  const score = (n, all, recent) => 7 * all[n] * HOT_COLD_WINDOW + 3 * recent[n] * draws.length;
+  const redScore = (n) => score(n, redAll, redRecent);
+  const byHeat = range(RED_MIN, RED_MAX).sort((a, b) => redScore(b) - redScore(a) || a - b);
+  const hottest = byHeat.slice(0, 3);
+  const coldest = byHeat.filter((n) => !hottest.includes(n))
+    .sort((a, b) => redScore(a) - redScore(b) || a - b).slice(0, 3);
+  const blueScore = (n) => score(n, blueAll, blueRecent);
+  const blue = range(BLUE_MIN, BLUE_MAX).filter((n) => !excludedBlues.has(n))
+    .sort((a, b) => blueScore(b) - blueScore(a) || a - b)[0];
+
+  return { reds: [...hottest, ...coldest].sort((a, b) => a - b), blue, type: "ai" };
 }
 
 function generateAiLines() {
+  const draws = strategyDraws();
   const blues = shuffled(range(BLUE_MIN, BLUE_MAX).filter((num) => num !== FIXED_THIRD_LINE.blue));
-  const patterns = Array.from({ length: CURRENT_PICK_COUNT - 1 }, sampleConsecutivePattern);
-  const lines = [];
-  let blockedReds = [...FIXED_THIRD_LINE.reds];
-  patterns.forEach((pattern, index) => {
-    const reds = generateRedsForPattern(pattern, blockedReds);
-    lines.push({ reds, blue: blues[index], type: "ai" });
-    blockedReds = [...new Set([...blockedReds, ...reds])];
-  });
-  lines.push({
-    reds: [...FIXED_THIRD_LINE.reds],
-    blue: FIXED_THIRD_LINE.blue,
-    type: "fixed",
-  });
-  return lines;
+  const first = { reds: generateRedsForPattern(sampleConsecutivePattern()), blue: blues[0], type: "ai" };
+  const second = hotColdLine(draws, new Set([first.blue, FIXED_THIRD_LINE.blue]));
+  return [first, second, { reds: [...FIXED_THIRD_LINE.reds], blue: FIXED_THIRD_LINE.blue, type: "fixed" }];
 }
 
 function makeBall(num, color, placeholder = false) {
@@ -650,7 +677,8 @@ function makeCurrentLine(line, index) {
   node.className = `current-line${line.type === "ai" ? " is-generated" : ""}`;
   const label = document.createElement("span");
   label.className = "line-label";
-  label.textContent = `第${index + 1}注（${line.type === "ai" ? "生成" : "固定"}）`;
+  const method = line.type === "fixed" ? "固定" : index === 1 ? "冷热号" : "生成";
+  label.textContent = `第${index + 1}注（${method}）`;
   node.append(label, makeNumberRow(line));
   return node;
 }
@@ -670,7 +698,12 @@ function renderGenerator() {
 function renderCurrentBet() {
   els.currentBetList.innerHTML = "";
   if (!state.currentLines.length) {
-    els.currentBetList.innerHTML = `<p class="empty-copy">点击 AI选号 生成本期投注号码</p>`;
+    els.currentBetList.innerHTML = "";
+    const message = document.createElement("p");
+    message.className = "empty-copy";
+    message.setAttribute("role", "status");
+    message.textContent = state.generationError || "点击 AI选号 生成本期投注号码";
+    els.currentBetList.append(message);
     els.betBtn.disabled = true;
     return;
   }
@@ -869,9 +902,16 @@ function repairHistoryIssueMismatches() {
 }
 
 function handleAiPick() {
-  const lines = generateAiLines();
-  state.generatedLine = lines[0];
-  state.currentLines = lines;
+  try {
+    const lines = generateAiLines();
+    state.generatedLine = lines[0];
+    state.currentLines = lines;
+    state.generationError = "";
+  } catch (error) {
+    state.generatedLine = null;
+    state.currentLines = [];
+    state.generationError = error.message;
+  }
   renderGenerator();
   renderCurrentBet();
 }
