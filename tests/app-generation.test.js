@@ -48,18 +48,14 @@ function loadGeneratorApi(overrides = {}) {
 globalThis.__testApi = {
   generateAiLines,
   strategyDraws,
-  hotColdLine,
-  pickTrendBlue,
+  redHeatScores,
+  stratifiedReds,
   handleAiPick,
+  makeCurrentLine,
   randomInt,
   getBetIssue,
   handleBet,
   repairHistoryIssueMismatches,
-  sampleConsecutivePattern,
-  sampleRunZone,
-  classifyConsecutiveReds,
-  matchesConsecutiveTarget,
-  generateRedsForTarget,
   shouldRefreshPendingDraw,
   mergeDrawSets,
   state,
@@ -81,6 +77,10 @@ function seededCrypto(seed = 12345) {
 
 function assertStrategy(lines) {
   assert.equal(lines.length, 3);
+  assert.equal(new Set(lines.flatMap((line) => line.reds)).size, 18);
+  for (const start of [1, 12, 23]) {
+    assert.equal(lines[0].reds.filter((n) => n >= start && n < start + 11).length, 2);
+  }
   assert.equal(new Set(lines.map((line) => line.blue)).size, 3);
   for (const line of lines) {
     assert.equal(line.reds.length, 6);
@@ -125,27 +125,40 @@ test("pending results poll from 21:16, stop once the expected draw is present", 
   assert.equal(shouldRefreshPendingDraw(Date.parse("2026-09-29T13:17:00Z")), false);
 });
 
-test("first line keeps weighted run shapes; reds can overlap and all blues stay distinct", () => {
-  const { handleAiPick, classifyConsecutiveReds, strategyDraws, hotColdLine, state } = loadGeneratorApi({ crypto: seededCrypto() });
-  const seenPatterns = new Set();
-  const seenFirstBlues = new Set();
-  let sawOverlap = false;
-  const draws = strategyDraws();
-  const expectedSecondReds = hotColdLine(draws, new Set([1])).reds;
-  for (let attempt = 0; attempt < 200; attempt += 1) {
+test("repeated picks cover 18 reds, preserve the fixed line and vary both AI lines", () => {
+  const { handleAiPick, state } = loadGeneratorApi({ crypto: seededCrypto() });
+  const blueSets = [new Set(), new Set()];
+  const redSets = [new Set(), new Set()];
+  for (let i = 0; i < 200; i += 1) {
     handleAiPick();
-    const lines = state.currentLines;
-    assertStrategy(lines);
-    assert.equal(state.generatedLine, lines[0]);
-    seenPatterns.add(classifyConsecutiveReds(lines[0].reds).patternId);
-    seenFirstBlues.add(lines[0].blue);
-    sawOverlap ||= lines[0].reds.some((n) => lines[1].reds.includes(n));
-    assert.deepEqual(lines[1].reds, expectedSecondReds);
-    assert.equal(lines[1].blue, hotColdLine(draws, new Set([1, lines[0].blue])).blue);
+    assertStrategy(state.currentLines);
+    assert.equal(state.generatedLine, state.currentLines[0]);
+    for (const j of [0, 1]) {
+      blueSets[j].add(state.currentLines[j].blue);
+      redSets[j].add(state.currentLines[j].reds.join(","));
+    }
   }
-  assert.equal(seenFirstBlues.size, 15);
-  assert.ok(sawOverlap);
-  for (const pattern of ["none", "onePair", "twoPairs", "oneTriple"]) assert.ok(seenPatterns.has(pattern));
+  for (const set of blueSets) assert.equal(set.size, 15);
+  for (const set of redSets) assert.ok(set.size > 180);
+});
+
+test("the rendered strategy labels match the three lines and retain every ball", () => {
+  const api = loadGeneratorApi({
+    crypto: seededCrypto(),
+    document: {
+      querySelector() { return {}; },
+      querySelectorAll() { return []; },
+      createElement() {
+        return { children: [], append(...nodes) { this.children.push(...nodes); } };
+      },
+    },
+  });
+  const labels = ["第1注（分区）", "第2注（冷热）", "第3注（固定）"];
+  api.generateAiLines().forEach((line, index) => {
+    const [label, row] = api.makeCurrentLine(line, index).children;
+    assert.equal(label.textContent, labels[index]);
+    assert.deepEqual(row.children.map((node) => Number(node.textContent)), [...line.reds, line.blue]);
+  });
 });
 
 test("first and fixed lines ignore history; scoring merges by issue, preferring verified live rows", () => {
@@ -170,47 +183,68 @@ test("first and fixed lines ignore history; scoring merges by issue, preferring 
   assert.deepEqual(right.state.history, history);
 });
 
-test("second line honors every red filter on the actual latest 10 draws", () => {
-  const api = loadGeneratorApi();
-  const draws = api.strategyDraws();
-  const recent = draws.slice(0, 10);
-  assert.equal(recent[0].issue, "2026145");
-  const line = api.hotColdLine(draws, new Set([1]));
-  const count = (n) => recent.filter((draw) => draw.reds.includes(n)).length;
-  const hot = line.reds.filter((n) => count(n) >= 3).length;
-  const cold = line.reds.filter((n) => count(n) === 0).length;
-  assert.ok(hot >= 2 && hot <= 3);
-  assert.ok(cold <= 1);
-  const zoneCounts = [1, 12, 23].map((low) => line.reds.filter((n) => n >= low && n < low + 11).length);
-  assert.ok(["2,2,2", "1,2,3"].includes(zoneCounts.sort().join(",")));
-  const odds = line.reds.filter((n) => n % 2).length;
-  const smalls = line.reds.filter((n) => n <= 16).length;
-  assert.ok(odds >= 2 && odds <= 4);
-  assert.ok(smalls >= 2 && smalls <= 4);
-  assert.equal(api.classifyConsecutiveReds(line.reds).patternId, "onePair");
-  const repeats = line.reds.filter((n) => recent[0].reds.includes(n)).length;
-  assert.ok(repeats >= 1 && repeats <= 2);
-  const sum = line.reds.reduce((a, b) => a + b, 0);
-  assert.ok(sum >= 90 && sum <= 130);
-  // Records outside the ten-draw window cannot change the red result.
-  assert.deepEqual(api.hotColdLine(recent, new Set([1])).reds, line.reds);
+test("standardized heat uses only completed 10/30/60 windows, newest draws first", () => {
+  const { strategyDraws, redHeatScores } = loadGeneratorApi();
+  const draws = strategyDraws();
+  const p = 6 / 33;
+  for (const size of [10, 29, 30, 59, 60, 61, draws.length]) {
+    const scores = redHeatScores(draws.slice(0, size));
+    const windows = [10, 30, 60].filter((w) => w <= size);
+    for (let n = 1; n <= 33; n += 1) {
+      const z = windows.map((w) => {
+        const k = draws.slice(0, w).filter((d) => d.reds.includes(n)).length;
+        return (k - w * p) / Math.sqrt(w * p * (1 - p));
+      });
+      assert.ok(Math.abs(scores[n] - z.reduce((a, b) => a + b, 0) / z.length) < 1e-12);
+    }
+  }
+  assert.throws(() => redHeatScores(draws.slice(0, 9)), /最近 10 期/);
 });
 
-test("blue reverses a run of three or more, rotates away from the latest hot ball, and honors exclusions", () => {
-  const { pickTrendBlue } = loadGeneratorApi();
-  const mk = (values) => values.map((blue) => ({blue}));
-  const streak = mk([2, 4, 6, 2, 3, 9, 11, 13, 15, 16]);
-  const result = pickTrendBlue(streak, new Set([1, 3]));
-  assert.equal(result, 9);
-  assert.equal(pickTrendBlue(mk([2, 4, 2, 5, 4, 6, 8, 7, 9, 10]), new Set([1])), 5);
-  assert.equal(pickTrendBlue(mk([2, 3, 4, 4, 6, 6, 8, 9, 10, 11]), new Set([1, 4])), 6);
-  assert.equal(pickTrendBlue(mk([2, 4, 5, 4, 4, 6, 8, 7, 9, 10]), new Set([1])), 4);
+test("second line draws two from each relative heat rank after excluding the other lines", () => {
+  const api = loadGeneratorApi({ crypto: seededCrypto(10) });
+  const pool = Array.from({ length: 21 }, (_, i) => i + 2);
+  const scores = Array.from({ length: 34 }, (_, n) => -n);
+  const seen = new Set();
+  for (let i = 0; i < 100; i += 1) {
+    const reds = api.stratifiedReds(pool, scores);
+    for (const start of [2, 9, 16]) {
+      assert.equal(reds.filter((r) => r >= start && r < start + 7).length, 2);
+    }
+    reds.forEach((n) => seen.add(n));
+  }
+  assert.equal(seen.size, 21);
+  const heat = api.redHeatScores(api.strategyDraws());
+  for (let i = 0; i < 25; i += 1) {
+    const [first, second, fixed] = api.generateAiLines();
+    const eligible = heat.slice(1).filter((_, i) =>
+      !first.reds.includes(i + 1) && !fixed.reds.includes(i + 1)).sort((a, b) => a - b);
+    const chosen = second.reds.map((n) => heat[n]).sort((a, b) => a - b);
+    // Boundary ties may be assigned to either adjacent rank.
+    for (let rank = 0; rank < 3; rank += 1) {
+      assert.ok(chosen[rank * 2] >= eligible[rank * 7]);
+      assert.ok(chosen[rank * 2 + 1] <= eligible[rank * 7 + 6]);
+    }
+  }
 });
 
-test("strict red filters do not degrade to an unqualified line", () => {
-  const { hotColdLine } = loadGeneratorApi();
-  const draws = Array.from({length: 10}, () => ({ reds: [1, 2, 3, 4, 5, 6], blue: 2 }));
-  assert.throws(() => hotColdLine(draws, new Set([1])), /未降级为随机/);
+test("equal scores are shuffled before splitting, not tied to low/mid/high numbers", () => {
+  const api = loadGeneratorApi({ crypto: seededCrypto(120) });
+  const pool = Array.from({ length: 21 }, (_, i) => i + 1);
+  const scores = Array(34).fill(0);
+  const picks = Array.from({ length: 40 }, () => api.stratifiedReds(pool, scores));
+  assert.ok(picks.some((reds) => reds.filter((n) => n <= 7).length > 2));
+  assert.equal(pool.join(","), Array.from({ length: 21 }, (_, i) => i + 1).join(","));
+});
+
+test("extreme repeat history still produces three disjoint lines without mutating draws", () => {
+  const api = loadGeneratorApi({ crypto: seededCrypto(), SsqStrategyHistory: [] });
+  api.state.draws = Array.from({ length: 10 }, (_, i) => ({
+    issue: String(2026001 + i), reds: [1, 14, 17, 18, 22, 26], blue: 1,
+  }));
+  const snapshot = structuredClone(api.state.draws);
+  assertStrategy(api.generateAiLines());
+  assert.deepEqual(api.state.draws, snapshot);
 });
 
 test("insufficient history does not silently return random or keep stale picks", () => {
@@ -222,50 +256,13 @@ test("insufficient history does not silently return random or keep stale picks",
   assert.match(state.generationError, /最近 10 期/);
 });
 
-test("pattern weights use the requested ten-thousandth boundaries", () => {
-  const rolls = [1, 3486, 7913, 8961, 8984, 9895, 9995];
-  const expected = ["none", "onePair", "twoPairs", "threePairs", "oneTriple", "oneQuad", "oneQuint"];
-  rolls.forEach((roll, index) => {
-    const { sampleConsecutivePattern } = loadGeneratorApi({
-      crypto: { getRandomValues(values) { values[0] = roll - 1; } },
-    });
-    assert.equal(sampleConsecutivePattern().id, expected[index]);
-  });
-});
-
-test("run zones use the exact historical occurrence weights", () => {
-  const cases = [
-    [2, [1, 739, 1439, 2170], ["low", "mid", "high", "cross"]],
-    [3, [1, 85, 191, 273], ["low", "mid", "high", "cross"]],
-    [4, [1, 10, 18, 27], ["low", "mid", "high", "cross"]],
-    [5, [1, 2], ["low", "cross"]],
-  ];
-  cases.forEach(([runLength, rolls, expected]) => {
-    rolls.forEach((roll, index) => {
-      const { sampleRunZone } = loadGeneratorApi({
-        crypto: { getRandomValues(values) { values[0] = roll - 1; } },
-      });
-      assert.equal(sampleRunZone(runLength), expected[index]);
-    });
-  });
-});
-
-test("red construction honors every supported consecutive structure", () => {
-  const api = loadGeneratorApi({ crypto: seededCrypto(7000) });
-  const targets = [
-    { patternId: "none", runLength: 1, runCount: 0, zones: [] },
-    { patternId: "onePair", runLength: 2, runCount: 1, zones: ["low"] },
-    { patternId: "twoPairs", runLength: 2, runCount: 2, zones: ["low", "mid"] },
-    { patternId: "threePairs", runLength: 2, runCount: 3, zones: ["low", "mid", "high"] },
-    { patternId: "oneTriple", runLength: 3, runCount: 1, zones: ["cross"] },
-    { patternId: "oneQuad", runLength: 4, runCount: 1, zones: ["mid"] },
-    { patternId: "oneQuint", runLength: 5, runCount: 1, zones: ["cross"] },
-  ];
-  targets.forEach((target) => {
-    const reds = api.generateRedsForTarget(target);
-    assert.ok(reds, `failed to construct ${target.patternId}`);
-    assert.equal(api.matchesConsecutiveTarget(reds, target), true);
-  });
+test("rolling historical windows use only past draws and retain all portfolio constraints", () => {
+  const api = loadGeneratorApi({ crypto: seededCrypto(1987), SsqStrategyHistory: [] });
+  const draws = api.strategyDraws([], ARCHIVE).reverse();
+  for (let i = 60; i < draws.length; i += 1) {
+    api.state.draws = draws.slice(i - 60, i);
+    assertStrategy(api.generateAiLines());
+  }
 });
 
 test("integer sampling rejects the partial crypto bucket", () => {

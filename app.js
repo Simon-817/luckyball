@@ -23,42 +23,8 @@ const DATA_SOURCES = [LOCAL_DATA_URL, DATA_URL, CDN_DATA_URL, LIVE_HTML_DATA_URL
 const REFRESH_DATA_SOURCES = [LOCAL_DATA_URL, LIVE_HTML_DATA_URL];
 const DRAW_REFRESH_INTERVAL_MS = 30_000;
 const PRIZE_DATA_URL = "./data/lottery_prizes.json";
-const HOT_COLD_WINDOW = 10;
-let lastRecentRedSearch;
+const HEAT_WINDOWS = [10, 30, 60];
 const FIXED_THIRD_LINE = { reds: [1, 14, 17, 18, 22, 26], blue: 1 };
-const CONSECUTIVE_PATTERN_WEIGHTS = [
-  { id: "none", weight: 3485, runLength: 1, runCount: 0 },
-  { id: "onePair", weight: 4427, runLength: 2, runCount: 1 },
-  { id: "twoPairs", weight: 1048, runLength: 2, runCount: 2 },
-  { id: "threePairs", weight: 23, runLength: 2, runCount: 3 },
-  { id: "oneTriple", weight: 911, runLength: 3, runCount: 1 },
-  { id: "oneQuad", weight: 100, runLength: 4, runCount: 1 },
-  { id: "oneQuint", weight: 6, runLength: 5, runCount: 1 },
-];
-const RUN_ZONE_WEIGHTS = {
-  2: [
-    { id: "low", weight: 738 },
-    { id: "mid", weight: 700 },
-    { id: "high", weight: 731 },
-    { id: "cross", weight: 139 },
-  ],
-  3: [
-    { id: "low", weight: 84 },
-    { id: "mid", weight: 106 },
-    { id: "high", weight: 82 },
-    { id: "cross", weight: 47 },
-  ],
-  4: [
-    { id: "low", weight: 9 },
-    { id: "mid", weight: 8 },
-    { id: "high", weight: 9 },
-    { id: "cross", weight: 9 },
-  ],
-  5: [
-    { id: "low", weight: 1 },
-    { id: "cross", weight: 1 },
-  ],
-};
 
 const FALLBACK_DRAWS = [
   { period: "26060", red_balls: ["07", "09", "10", "16", "22", "27"], blue_ball: "11", date: "2026-05-28" },
@@ -427,165 +393,6 @@ function shuffled(items) {
   return result;
 }
 
-function weightedChoice(options) {
-  const totalWeight = options.reduce((sum, option) => sum + option.weight, 0);
-  let roll = randomInt(1, totalWeight);
-  for (const option of options) {
-    roll -= option.weight;
-    if (roll <= 0) return option;
-  }
-  return options[options.length - 1];
-}
-
-function sampleConsecutivePattern() {
-  return weightedChoice(CONSECUTIVE_PATTERN_WEIGHTS);
-}
-
-function sampleRunZone(runLength) {
-  return weightedChoice(RUN_ZONE_WEIGHTS[runLength]).id;
-}
-
-function consecutiveRuns(reds) {
-  const sorted = [...reds].sort((left, right) => left - right);
-  const runs = [];
-  let current = [sorted[0]];
-  for (let index = 1; index < sorted.length; index += 1) {
-    if (sorted[index] === sorted[index - 1] + 1) {
-      current.push(sorted[index]);
-      continue;
-    }
-    if (current.length >= 2) runs.push(current);
-    current = [sorted[index]];
-  }
-  if (current.length >= 2) runs.push(current);
-  return runs;
-}
-
-function runZone(run) {
-  if (run.every((num) => num <= 11)) return "low";
-  if (run.every((num) => num >= 12 && num <= 22)) return "mid";
-  if (run.every((num) => num >= 23)) return "high";
-  return "cross";
-}
-
-function classifyConsecutiveReds(reds) {
-  const runs = consecutiveRuns(reds);
-  if (!runs.length) return { patternId: "none", runs, maxRunLength: 1 };
-
-  const maxRunLength = Math.max(...runs.map((run) => run.length));
-  const maxRuns = runs.filter((run) => run.length === maxRunLength);
-  let patternId = "unsupported";
-  if (maxRunLength === 2 && maxRuns.length >= 1 && maxRuns.length <= 3) {
-    patternId = ["", "onePair", "twoPairs", "threePairs"][maxRuns.length];
-  } else if (maxRunLength === 3 && maxRuns.length === 1) {
-    patternId = "oneTriple";
-  } else if (maxRunLength === 4 && maxRuns.length === 1) {
-    patternId = "oneQuad";
-  } else if (maxRunLength === 5 && maxRuns.length === 1) {
-    patternId = "oneQuint";
-  }
-  return { patternId, runs, maxRunLength };
-}
-
-function sameZoneMultiset(actual, expected) {
-  return [...actual].sort().join(",") === [...expected].sort().join(",");
-}
-
-function matchesConsecutiveTarget(reds, target) {
-  const classification = classifyConsecutiveReds(reds);
-  if (classification.patternId !== target.patternId) return false;
-  if (target.patternId === "none") return true;
-  const targetZones = classification.runs
-    .filter((run) => run.length === target.runLength)
-    .map(runZone);
-  return sameZoneMultiset(targetZones, target.zones);
-}
-
-function possibleRunStarts(runLength, zone, allowed) {
-  const starts = [];
-  for (let start = RED_MIN; start <= RED_MAX - runLength + 1; start += 1) {
-    const run = range(start, start + runLength - 1);
-    if (runZone(run) === zone && run.every((num) => allowed.has(num))) starts.push(start);
-  }
-  return starts;
-}
-
-function tryGenerateReds(target, allowedNumbers, maxAttempts = 500) {
-  if (allowedNumbers.length < 6) return null;
-  const allowed = new Set(allowedNumbers);
-  const startPools = new Map();
-  for (const zone of new Set(target.zones)) {
-    const starts = possibleRunStarts(target.runLength, zone, allowed);
-    if (!starts.length) return null;
-    startPools.set(zone, starts);
-  }
-
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const selected = new Set();
-    let validRuns = true;
-    for (const zone of shuffled(target.zones)) {
-      const starts = startPools.get(zone).filter((start) =>
-        range(start, start + target.runLength - 1).every((num) => !selected.has(num))
-      );
-      if (!starts.length) {
-        validRuns = false;
-        break;
-      }
-      const start = starts[randomInt(0, starts.length - 1)];
-      range(start, start + target.runLength - 1).forEach((num) => selected.add(num));
-    }
-    if (!validRuns || selected.size > 6) continue;
-
-    const remaining = shuffled(allowedNumbers.filter((num) => !selected.has(num)));
-    const needed = 6 - selected.size;
-    if (remaining.length < needed) continue;
-    const reds = [...selected, ...remaining.slice(0, needed)].sort((left, right) => left - right);
-    if (matchesConsecutiveTarget(reds, target)) return reds;
-  }
-  return null;
-}
-
-function findMatchingCombination(target, allowedNumbers) {
-  const candidates = shuffled(allowedNumbers);
-  const length = candidates.length;
-  if (length < 6) return null;
-  for (let a = 0; a < length - 5; a += 1) {
-    for (let b = a + 1; b < length - 4; b += 1) {
-      for (let c = b + 1; c < length - 3; c += 1) {
-        for (let d = c + 1; d < length - 2; d += 1) {
-          for (let e = d + 1; e < length - 1; e += 1) {
-            for (let f = e + 1; f < length; f += 1) {
-              const reds = [candidates[a], candidates[b], candidates[c], candidates[d], candidates[e], candidates[f]]
-                .sort((left, right) => left - right);
-              if (matchesConsecutiveTarget(reds, target)) return reds;
-            }
-          }
-        }
-      }
-    }
-  }
-  return null;
-}
-
-function generateRedsForTarget(target) {
-  const allReds = range(RED_MIN, RED_MAX);
-  return tryGenerateReds(target, allReds) || findMatchingCombination(target, allReds);
-}
-
-function generateRedsForPattern(pattern) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const target = {
-      patternId: pattern.id,
-      runLength: pattern.runLength,
-      runCount: pattern.runCount,
-      zones: Array.from({ length: pattern.runCount }, () => sampleRunZone(pattern.runLength)),
-    };
-    const reds = generateRedsForTarget(target);
-    if (reds) return reds;
-  }
-  throw new Error("本次未生成符合连号规则的号码，请重试");
-}
-
 function strategyDraws(currentDraws = state.draws, archive = globalThis.SsqStrategyHistory) {
   const byIssue = new Map();
   const add = (issue, reds, blue) => {
@@ -602,91 +409,59 @@ function strategyDraws(currentDraws = state.draws, archive = globalThis.SsqStrat
   return [...byIssue.values()].sort((a, b) => Number(b.issue) - Number(a.issue));
 }
 
-function balancedRecentReds(recent) {
-  const key = recent.map(({ reds }) => reds.join(",")).join(";");
-  if (lastRecentRedSearch?.key === key) return lastRecentRedSearch.reds;
+// Take two without replacement from each of three groups. With disjoint groups,
+// each member of a group of size m has the same inclusion probability 2/m.
+function pickTwoPerGroup(groups) {
+  return groups.flatMap((group) => shuffled(group).slice(0, 2)).sort((a, b) => a - b);
+}
+
+function zonedReds(pool) {
+  const zones = [[], [], []];
+  for (const n of pool) zones[Math.floor((n - RED_MIN) / 11)].push(n);
+  return pickTwoPerGroup(zones);
+}
+
+// Each ball's marginal count in w independent draws is Binomial(w, 6/33).
+// Average standardized counts across complete windows for descriptive ranking
+// only. The windows overlap, so this score is not a significance test.
+function redHeatScores(draws) {
+  const windows = HEAT_WINDOWS.filter((w) => w <= draws.length);
+  if (!windows.length) throw new Error("第 2 注需要最近 10 期开奖记录，数据暂未加载完整");
+  const p = 6 / (RED_MAX - RED_MIN + 1);
   const hits = Array(RED_MAX + 1).fill(0);
-  for (const { reds } of recent) for (const n of reds) hits[n] += 1;
-  const latest = new Set(recent[0].reds);
-  const zones = [0, 0, 0];
-  const picks = [];
-  let best = null;
-  let bestRank = Infinity;
-
-  // Lexicographic preferences: zones, parity, size, closeness to 110, then recent hits.
-  // Ascending enumeration breaks any remaining tie by the lexicographically smallest combination.
-  function search(start, hot, cold, repeats, odds, small, pairs, sum, heat) {
-    const left = 6 - picks.length;
-    if (hot > 3 || cold > 1 || repeats > 2 || odds > 4 || small > 4 || pairs > 1 ||
-        hot + left < 2 || repeats + left < 1 || odds + left < 2 || small + left < 2) return;
-    if (sum + left * (2 * start + left - 1) / 2 > 130 ||
-        sum + left * (2 * RED_MAX - left + 1) / 2 < 90) return;
-    if (!left) {
-      if (pairs !== 1 || zones.some((count) => count === 0)) return;
-      const zonePenalty = zones.every((count) => count === 2) ? 0 : 1;
-      const rank = (((zonePenalty * 2 + Math.abs(odds - 3)) * 2 + Math.abs(small - 3)) * 21 +
-        Math.abs(sum - 110)) * 61 + (60 - heat);
-      if (rank < bestRank) {
-        bestRank = rank;
-        best = [...picks];
-      }
-      return;
+  const scores = Array(RED_MAX + 1).fill(0);
+  let start = 0;
+  for (const w of windows) {
+    for (let i = start; i < w; i += 1) {
+      for (const n of draws[i].reds) hits[n] += 1;
     }
-    for (let n = start; n <= RED_MAX - left + 1; n += 1) {
-      const zone = Math.floor((n - 1) / 11);
-      if (zones[zone] === 3) continue;
-      const extraPair = picks.length > 0 && picks[picks.length - 1] === n - 1;
-      picks.push(n);
-      zones[zone] += 1;
-      search(n + 1, hot + (hits[n] >= 3), cold + (hits[n] === 0), repeats + latest.has(n),
-        odds + (n % 2), small + (n <= 16), pairs + extraPair, sum + n, heat + hits[n]);
-      zones[zone] -= 1;
-      picks.pop();
+    const deviation = Math.sqrt(w * p * (1 - p));
+    for (let n = RED_MIN; n <= RED_MAX; n += 1) {
+      scores[n] += (hits[n] - w * p) / deviation / windows.length;
     }
+    start = w;
   }
-  search(RED_MIN, 0, 0, 0, 0, 0, 0, 0, 0);
-  lastRecentRedSearch = { key, reds: best };
-  return best;
+  return scores;
 }
 
-function pickTrendBlue(draws, excludedBlues) {
-  const recent = draws.slice(0, HOT_COLD_WINDOW);
-  const hits = Array(BLUE_MAX + 1).fill(0);
-  for (const { blue } of recent) hits[blue] += 1;
-  const lastParity = recent[0].blue % 2;
-  let streak = 0;
-  for (const { blue } of recent) {
-    if (blue % 2 !== lastParity) break;
-    streak += 1;
-  }
-  const preferWarm = hits[recent[0].blue] >= 2;
-  const lastSeen = Array(BLUE_MAX + 1).fill(Infinity);
-  draws.forEach(({ blue }, index) => {
-    if (lastSeen[blue] === Infinity) lastSeen[blue] = index;
-  });
-  const parityPenalty = (n) => streak >= 3 && n % 2 === lastParity ? 1 : 0;
-  const temperatureRank = (n) => hits[n] === 0 ? 2 : ((hits[n] === 1) === preferWarm ? 0 : 1);
-  return range(BLUE_MIN, BLUE_MAX).filter((n) => !excludedBlues.has(n))
-    .sort((a, b) => parityPenalty(a) - parityPenalty(b) ||
-      temperatureRank(a) - temperatureRank(b) ||
-      hits[b] - hits[a] || lastSeen[a] - lastSeen[b] || a - b)[0];
-}
-
-function hotColdLine(draws, excludedBlues) {
-  if (draws.length < HOT_COLD_WINDOW) {
-    throw new Error("第 2 注需要最近 10 期开奖记录，数据暂未加载完整");
-  }
-  const reds = balancedRecentReds(draws.slice(0, HOT_COLD_WINDOW));
-  if (!reds) throw new Error("近 10 期没有同时满足全部红球规则的组合，未降级为随机选号");
-  return { reds: [...reds], blue: pickTrendBlue(draws, excludedBlues), type: "ai" };
+function stratifiedReds(pool, scores) {
+  // Randomize ties before sorting. The 21 unused reds form three relative
+  // ranks of seven, not predictions. Even the coldest and hottest get 2/7.
+  const ranked = shuffled(pool).sort((a, b) => scores[a] - scores[b]);
+  return pickTwoPerGroup([ranked.slice(0, 7), ranked.slice(7, 14), ranked.slice(14)]);
 }
 
 function generateAiLines() {
-  const draws = strategyDraws();
-  const blues = shuffled(range(BLUE_MIN, BLUE_MAX).filter((num) => num !== FIXED_THIRD_LINE.blue));
-  const first = { reds: generateRedsForPattern(sampleConsecutivePattern()), blue: blues[0], type: "ai" };
-  const second = hotColdLine(draws, new Set([first.blue, FIXED_THIRD_LINE.blue]));
-  return [first, second, { reds: [...FIXED_THIRD_LINE.reds], blue: FIXED_THIRD_LINE.blue, type: "fixed" }];
+  const scores = redHeatScores(strategyDraws());
+  const pool = range(RED_MIN, RED_MAX).filter((n) => !FIXED_THIRD_LINE.reds.includes(n));
+  const first = zonedReds(pool);
+  const second = stratifiedReds(pool.filter((n) => !first.includes(n)), scores);
+  const blues = shuffled(range(BLUE_MIN, BLUE_MAX).filter((n) => n !== FIXED_THIRD_LINE.blue));
+  return [
+    { reds: first, blue: blues[0], type: "ai" },
+    { reds: second, blue: blues[1], type: "ai" },
+    { reds: [...FIXED_THIRD_LINE.reds], blue: FIXED_THIRD_LINE.blue, type: "fixed" },
+  ];
 }
 
 function makeBall(num, color, placeholder = false) {
@@ -724,7 +499,7 @@ function makeCurrentLine(line, index) {
   node.className = `current-line${line.type === "ai" ? " is-generated" : ""}`;
   const label = document.createElement("span");
   label.className = "line-label";
-  const method = line.type === "fixed" ? "固定" : index === 1 ? "冷热＋形态" : "生成";
+  const method = line.type === "fixed" ? "固定" : index === 1 ? "冷热" : "分区";
   label.textContent = `第${index + 1}注（${method}）`;
   node.append(label, makeNumberRow(line));
   return node;
