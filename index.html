@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>双色球选号</title>
-    <link rel="stylesheet" href="./styles.css?v=20260617-stats-v1" />
+    <link rel="stylesheet" href="./styles.css?v=20261230-joint-v4" />
   </head>
   <body>
     <main class="page-shell">
@@ -31,6 +31,10 @@
         <div class="current-lines" id="currentBetList">
           <p class="empty-copy">点击 AI选号 生成本期投注号码</p>
         </div>
+        <details class="pick-details" id="pickDetails" hidden>
+          <summary>本次选号依据</summary>
+          <div id="pickExplanation"></div>
+        </details>
         <button class="bet-button" id="betBtn" type="button" disabled>投注</button>
       </section>
 
@@ -103,6 +107,7 @@
     <script src="./history-utils.js?v=20260929-live-draw-v11"></script>
     <script src="./restored-history.js?v=20260929-live-draw-v11"></script>
     <script src="./data/ssq-strategy-history.js?v=2026145"></script>
-    <script src="./app.js?v=20261230-stratified-v3"></script>
+    <script src="./pick-strategy.js?v=20261230-joint-v4"></script>
+    <script src="./app.js?v=20261230-joint-v4"></script>
   </body>
 </html>

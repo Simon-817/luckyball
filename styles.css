@@ -280,6 +280,31 @@ h2 {
   background: var(--blue);
 }
 
+.pick-details {
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: #505969;
+  line-height: 1.65;
+}
+
+.pick-details summary {
+  cursor: pointer;
+  padding: 10px 0 2px;
+  font-weight: 650;
+  color: var(--blue-dark);
+}
+
+.pick-details strong {
+  display: block;
+  margin-top: 12px;
+  color: var(--ink);
+}
+
+.pick-details p {
+  margin: 4px 0;
+}
+
 .bet-button {
   margin-top: 14px;
 }

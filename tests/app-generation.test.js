@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { createHash } = require("node:crypto");
+const PickStrategy = require("../pick-strategy");
 
 const APP_JS = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
 const ARCHIVE = vm.runInNewContext(
@@ -22,6 +22,7 @@ function loadGeneratorApi(overrides = {}) {
     setAttribute() {},
   };
   const context = {
+    PickStrategy,
     SsqStrategyHistory: ARCHIVE,
     document: {
       activeElement: noopElement,
@@ -48,8 +49,7 @@ function loadGeneratorApi(overrides = {}) {
 globalThis.__testApi = {
   generateAiLines,
   strategyDraws,
-  redHeatScores,
-  stratifiedReds,
+  renderPickDetails,
   handleAiPick,
   makeCurrentLine,
   randomInt,
@@ -69,7 +69,11 @@ globalThis.__testApi = {
 function seededCrypto(seed = 12345) {
   return {
     getRandomValues(values) {
-      values[0] = createHash("sha256").update(String(seed++)).digest().readUInt32LE(0);
+      // Repeatable xorshift32 for test fixtures only.
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      values[0] = seed >>> 0;
       return values;
     },
   };
@@ -161,7 +165,7 @@ test("the rendered strategy labels match the three lines and retain every ball",
   });
 });
 
-test("first and fixed lines ignore history; scoring merges by issue, preferring verified live rows", () => {
+test("both generated lines use history, the fixed line stays identical and verified live rows win", () => {
   const left = loadGeneratorApi({ crypto: seededCrypto() });
   const right = loadGeneratorApi({ crypto: seededCrypto() });
   const history = [{ issue: "2026082", lines: [{ reds: [2, 4, 6, 8, 10, 12], blue: 2 }] }];
@@ -176,20 +180,25 @@ test("first and fixed lines ignore history; scoring merges by issue, preferring 
   assert.equal(draws[0].issue, "2026146");
   assert.equal(draws[1].blue, 16);
   assert.equal(right.strategyDraws([], ARCHIVE).length, 3542);
+  const changed = [false, false];
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const a = left.generateAiLines(), b = right.generateAiLines();
-    assert.equal(JSON.stringify([a[0],a[2]]), JSON.stringify([b[0],b[2]]));
+    assert.deepEqual([...a[2].reds], [...b[2].reds]);
+    assert.equal(a[2].blue, b[2].blue);
+    for (const j of [0, 1]) changed[j] ||= a[j].reds.join() !== b[j].reds.join();
   }
+  assert.deepEqual(changed, [true, true]);
   assert.deepEqual(right.state.history, history);
 });
 
-test("standardized heat uses only completed 10/30/60 windows, newest draws first", () => {
-  const { strategyDraws, redHeatScores } = loadGeneratorApi();
+test("standardized heat uses only completed 10/30/60/100 windows, newest draws first", () => {
+  const { strategyDraws } = loadGeneratorApi();
+  const redHeatScores = (draws) => PickStrategy.analyse(draws).red.heat;
   const draws = strategyDraws();
   const p = 6 / 33;
-  for (const size of [10, 29, 30, 59, 60, 61, draws.length]) {
+  for (const size of [10, 29, 30, 59, 60, 61, 99, 100, 300, draws.length]) {
     const scores = redHeatScores(draws.slice(0, size));
-    const windows = [10, 30, 60].filter((w) => w <= size);
+    const windows = [10, 30, 60, 100].filter((w) => w <= size);
     for (let n = 1; n <= 33; n += 1) {
       const z = windows.map((w) => {
         const k = draws.slice(0, w).filter((d) => d.reds.includes(n)).length;
@@ -207,14 +216,14 @@ test("second line draws two from each relative heat rank after excluding the oth
   const scores = Array.from({ length: 34 }, (_, n) => -n);
   const seen = new Set();
   for (let i = 0; i < 100; i += 1) {
-    const reds = api.stratifiedReds(pool, scores);
+    const reds = PickStrategy.twoFromEach(PickStrategy.heatGroups(pool, scores, api.randomInt), api.randomInt);
     for (const start of [2, 9, 16]) {
       assert.equal(reds.filter((r) => r >= start && r < start + 7).length, 2);
     }
     reds.forEach((n) => seen.add(n));
   }
   assert.equal(seen.size, 21);
-  const heat = api.redHeatScores(api.strategyDraws());
+  const heat = PickStrategy.analyse(api.strategyDraws()).red.heat;
   for (let i = 0; i < 25; i += 1) {
     const [first, second, fixed] = api.generateAiLines();
     const eligible = heat.slice(1).filter((_, i) =>
@@ -232,7 +241,7 @@ test("equal scores are shuffled before splitting, not tied to low/mid/high numbe
   const api = loadGeneratorApi({ crypto: seededCrypto(120) });
   const pool = Array.from({ length: 21 }, (_, i) => i + 1);
   const scores = Array(34).fill(0);
-  const picks = Array.from({ length: 40 }, () => api.stratifiedReds(pool, scores));
+  const picks = Array.from({ length: 40 }, () => PickStrategy.twoFromEach(PickStrategy.heatGroups(pool, scores, api.randomInt), api.randomInt));
   assert.ok(picks.some((reds) => reds.filter((n) => n <= 7).length > 2));
   assert.equal(pool.join(","), Array.from({ length: 21 }, (_, i) => i + 1).join(","));
 });
@@ -253,6 +262,7 @@ test("insufficient history does not silently return random or keep stale picks",
   handleAiPick();
   assert.equal(state.currentLines.length, 0);
   assert.equal(state.generatedLine, null);
+  assert.equal(state.pickDetails, null);
   assert.match(state.generationError, /最近 10 期/);
 });
 
@@ -260,8 +270,10 @@ test("rolling historical windows use only past draws and retain all portfolio co
   const api = loadGeneratorApi({ crypto: seededCrypto(1987), SsqStrategyHistory: [] });
   const draws = api.strategyDraws([], ARCHIVE).reverse();
   for (let i = 60; i < draws.length; i += 1) {
-    api.state.draws = draws.slice(i - 60, i);
+    api.state.draws = draws.slice(Math.max(0, i - 300), i);
     assertStrategy(api.generateAiLines());
+    assert.equal(api.state.pickDetails.issue, draws[i - 1].issue);
+    assert.ok(Number.isFinite(api.state.pickDetails.score));
   }
 });
 
@@ -338,4 +350,45 @@ test("bet history is not saved before latest draw data is loaded", () => {
   handleBet();
 
   assert.equal(state.history.length, 0);
+});
+
+
+test("pick explanation is tied to the current generation and resets on errors", () => {
+  const elements = new Map();
+  function element() {
+    return {
+      children: [],
+      set innerHTML(text) { if (!text) this.children.length = 0; },
+      append(...items) { this.children.push(...items); },
+      setAttribute() {},
+    };
+  }
+  const api = loadGeneratorApi({
+    crypto: seededCrypto(67), SsqStrategyHistory: [],
+    document: {
+      querySelector(key) {
+        if (!elements.has(key)) elements.set(key, element());
+        return elements.get(key);
+      },
+      querySelectorAll() { return []; },
+      createElement: element,
+    },
+  });
+  const details = elements.get("#pickDetails");
+  const summary = () => elements.get("#pickExplanation").children.map((p) => p.textContent).join(" ");
+  api.renderPickDetails();
+  assert.equal(details.hidden, true);
+  api.state.draws = api.strategyDraws([], ARCHIVE);
+  api.handleAiPick();
+  assert.equal(details.hidden, false);
+  assert.match(summary(), /2026145/);
+  for (const word of ["二项", "几何分布", "泊松", "超几何", "容斥", "卡方", "128", "16"]) {
+    assert.ok(summary().includes(word));
+  }
+  for (const s of api.state.pickDetails.stats) assert.ok(summary().includes("和值 " + s.sum));
+  api.state.draws = [];
+  api.handleAiPick();
+  assert.equal(details.hidden, true);
+  assert.equal(summary(), "");
+  assert.equal(api.state.pickDetails, null);
 });

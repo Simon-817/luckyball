@@ -23,7 +23,6 @@ const DATA_SOURCES = [LOCAL_DATA_URL, DATA_URL, CDN_DATA_URL, LIVE_HTML_DATA_URL
 const REFRESH_DATA_SOURCES = [LOCAL_DATA_URL, LIVE_HTML_DATA_URL];
 const DRAW_REFRESH_INTERVAL_MS = 30_000;
 const PRIZE_DATA_URL = "./data/lottery_prizes.json";
-const HEAT_WINDOWS = [10, 30, 60];
 const FIXED_THIRD_LINE = { reds: [1, 14, 17, 18, 22, 26], blue: 1 };
 
 const FALLBACK_DRAWS = [
@@ -67,6 +66,7 @@ const state = {
   generatedLine: null,
   generationError: "",
   currentLines: [],
+  pickDetails: null,
   history: [],
   historyFilter: "30d",
   historyPage: 1,
@@ -82,6 +82,8 @@ const els = {
   generatorBalls: document.querySelector("#generatorBalls"),
   aiPickBtn: document.querySelector("#aiPickBtn"),
   currentBetList: document.querySelector("#currentBetList"),
+  pickDetails: document.querySelector("#pickDetails"),
+  pickExplanation: document.querySelector("#pickExplanation"),
   betBtn: document.querySelector("#betBtn"),
   countdown: document.querySelector("#countdown"),
   latestDrawCard: document.querySelector("#latestDrawCard"),
@@ -384,15 +386,6 @@ function formatDuration(ms) {
   return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
 }
 
-function shuffled(items) {
-  const result = [...items];
-  for (let index = result.length - 1; index > 0; index -= 1) {
-    const other = randomInt(0, index);
-    [result[index], result[other]] = [result[other], result[index]];
-  }
-  return result;
-}
-
 function strategyDraws(currentDraws = state.draws, archive = globalThis.SsqStrategyHistory) {
   const byIssue = new Map();
   const add = (issue, reds, blue) => {
@@ -409,59 +402,43 @@ function strategyDraws(currentDraws = state.draws, archive = globalThis.SsqStrat
   return [...byIssue.values()].sort((a, b) => Number(b.issue) - Number(a.issue));
 }
 
-// Take two without replacement from each of three groups. With disjoint groups,
-// each member of a group of size m has the same inclusion probability 2/m.
-function pickTwoPerGroup(groups) {
-  return groups.flatMap((group) => shuffled(group).slice(0, 2)).sort((a, b) => a - b);
-}
-
-function zonedReds(pool) {
-  const zones = [[], [], []];
-  for (const n of pool) zones[Math.floor((n - RED_MIN) / 11)].push(n);
-  return pickTwoPerGroup(zones);
-}
-
-// Each ball's marginal count in w independent draws is Binomial(w, 6/33).
-// Average standardized counts across complete windows for descriptive ranking
-// only. The windows overlap, so this score is not a significance test.
-function redHeatScores(draws) {
-  const windows = HEAT_WINDOWS.filter((w) => w <= draws.length);
-  if (!windows.length) throw new Error("第 2 注需要最近 10 期开奖记录，数据暂未加载完整");
-  const p = 6 / (RED_MAX - RED_MIN + 1);
-  const hits = Array(RED_MAX + 1).fill(0);
-  const scores = Array(RED_MAX + 1).fill(0);
-  let start = 0;
-  for (const w of windows) {
-    for (let i = start; i < w; i += 1) {
-      for (const n of draws[i].reds) hits[n] += 1;
-    }
-    const deviation = Math.sqrt(w * p * (1 - p));
-    for (let n = RED_MIN; n <= RED_MAX; n += 1) {
-      scores[n] += (hits[n] - w * p) / deviation / windows.length;
-    }
-    start = w;
-  }
-  return scores;
-}
-
-function stratifiedReds(pool, scores) {
-  // Randomize ties before sorting. The 21 unused reds form three relative
-  // ranks of seven, not predictions. Even the coldest and hottest get 2/7.
-  const ranked = shuffled(pool).sort((a, b) => scores[a] - scores[b]);
-  return pickTwoPerGroup([ranked.slice(0, 7), ranked.slice(7, 14), ranked.slice(14)]);
-}
-
 function generateAiLines() {
-  const scores = redHeatScores(strategyDraws());
-  const pool = range(RED_MIN, RED_MAX).filter((n) => !FIXED_THIRD_LINE.reds.includes(n));
-  const first = zonedReds(pool);
-  const second = stratifiedReds(pool.filter((n) => !first.includes(n)), scores);
-  const blues = shuffled(range(BLUE_MIN, BLUE_MAX).filter((n) => n !== FIXED_THIRD_LINE.blue));
-  return [
-    { reds: first, blue: blues[0], type: "ai" },
-    { reds: second, blue: blues[1], type: "ai" },
-    { reds: [...FIXED_THIRD_LINE.reds], blue: FIXED_THIRD_LINE.blue, type: "fixed" },
-  ];
+  const { lines, ...details } = PickStrategy.select(strategyDraws(), FIXED_THIRD_LINE, randomInt);
+  state.pickDetails = details;
+  return lines;
+}
+
+function renderPickDetails() {
+  const info = state.pickDetails;
+  els.pickDetails.hidden = !info;
+  els.pickExplanation.innerHTML = "";
+  if (!info) {
+    els.pickDetails.open = false;
+    return;
+  }
+  const add = (text, tag = "p") => {
+    const item = document.createElement(tag);
+    item.textContent = text;
+    els.pickExplanation.append(item);
+  };
+  add(`截至第 ${info.issue} 期 · 使用最近 ${info.n} 期记录`, "strong");
+  add(`用蒙特卡洛抽样生成 ${info.sampled} 组候选，按两注的搭配和三注间的差异排序，从前 ${info.shortlisted} 组中随机选一组。三注合计 18 个不同红球、3 个不同蓝球。`);
+  info.stats.forEach((stats, i) => {
+    const gap = info.blueGaps[i];
+    add(i === 0 ? "第一注 · 红球三区各取 2 个" : "第二注 · 剩余红球按冷热分三档，各取 2 个", "strong");
+    add(`奇偶 ${stats.odd}∶${6 - stats.odd} · 大小 ${6 - stats.small}∶${stats.small} · 和值 ${stats.sum} · 上期重号 ${stats.repeats} 个 · 连号 ${stats.adjacent} 对`);
+    add(`红球遗漏（短、中、长） ${stats.gaps.join("∶")}。蓝球 ${pad(state.currentLines[i].blue)} ${gap ? `已遗漏${gap === info.n ? "至少" : ""} ${gap} 期` : "上期已开出"}。`);
+    add(`近 ${Math.min(info.n, 100)} 期，这 6 个红球中有 ${stats.pairs[0]} 个没与本注蓝球同开，${stats.pairs[1]} 个同开过 1 次，${stats.pairs[2]} 个同开过至少 2 次。`);
+  });
+  add("两注如何一起筛选", "strong");
+  add(`用近 ${info.windows.join("、")} 期的二项分布标准分比较冷热，用几何分布划分遗漏，用泊松分布估算红蓝同开的次数分布。蓝球也要兼顾冷热和遗漏差异。`);
+  add(`用超几何分布比较奇偶、大小和重号，用组合计数比较连号，按和值与理论均值的距离衡量偏离。按容斥原理去掉三注重复的形态特征，保留了 ${info.coverage} 项，最多 15 项。`);
+  const flags = info.checks.map((check, i) => {
+    const value = check.statistic === null ? "样本不足" : check.statistic.toFixed(2);
+    return `${i ? "蓝球" : "红球"} ${value}${check.flagged ? "（相关评分已减半）" : ""}`;
+  });
+  add(`频次卡方检验 · ${flags.join("，")}。超过 1% 显著性阈值时降低对应历史偏好的权重。`);
+  add(`按公平独立开奖计算，这三注至少中一次常规奖的概率为 ${(100 * info.odds.regular).toFixed(2)}%，若当期含福运奖则为 ${(100 * info.odds.withFortune).toFixed(2)}%。所有同样分散的三注都相同，评分只衡量搭配。`);
 }
 
 function makeBall(num, color, placeholder = false) {
@@ -518,6 +495,7 @@ function renderGenerator() {
 }
 
 function renderCurrentBet() {
+  renderPickDetails();
   els.currentBetList.innerHTML = "";
   if (!state.currentLines.length) {
     els.currentBetList.innerHTML = "";
@@ -732,6 +710,7 @@ function handleAiPick() {
   } catch (error) {
     state.generatedLine = null;
     state.currentLines = [];
+    state.pickDetails = null;
     state.generationError = error.message;
   }
   renderGenerator();
@@ -759,6 +738,7 @@ function handleBet() {
   saveHistory();
   state.generatedLine = null;
   state.currentLines = [];
+  state.pickDetails = null;
   renderAll();
 }
 
